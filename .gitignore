@@ -23,6 +23,9 @@ notebooks/dFF_dynamics/dFF_cluster_anm_parameters.py
 *.tif
 *.tiff
 *.svg
+*.json
+*.xls*
+.DS_Store
 
 
 # Byte-compiled / optimized / DLL files
