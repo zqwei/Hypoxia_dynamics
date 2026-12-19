@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import scipy.cluster.hierarchy as sch
+from scipy.special import betaln, expit
 from scipy.stats import rankdata, spearmanr, zscore
 from sklearn.decomposition import FactorAnalysis
 
@@ -92,6 +93,110 @@ def loadings_to_labels(
                 np.argmax(np.abs(working[valid_secondary, 1:]), axis=1) + label_max
             )
     return labels
+
+
+def loading_noise_sd(zdff: np.ndarray, loadings: np.ndarray, *, columns=None, block: int = 300) -> np.ndarray:
+    """Per-cell sd of the loading estimates, from interleaved split-half regressions.
+
+    ``loadings`` are all FA loadings (cells x K). Time is cut into alternating ``block``-frame halves,
+    the loadings are re-estimated on each half with the full-data scores held fixed, and half the
+    difference is the sd of the full-data estimate (loading units). ``columns`` (boolean mask or index)
+    selects the components pooled into the per-cell value.
+    """
+    scores = zscore(factor_scores(zdff, loadings), axis=1)
+    half = (np.arange(zdff.shape[1]) // block) % 2 == 1
+    diff = factor_loadings(zdff[:, half], scores[:, half]) - factor_loadings(zdff[:, ~half], scores[:, ~half])
+    if columns is not None:
+        diff = diff[:, columns]
+    return np.sqrt((diff**2).mean(axis=1)) / 2
+
+
+def tpb_shrink_loadings(
+    loadings: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    a: float = 0.5,
+    b: float = 0.5,
+    phi: float | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Shrinkage of loadings under a three-parameter-beta (TPB) prior.
+
+    Each loading is modelled as l = w + noise(sd=sigma_i), w | kappa ~ N(0, sigma_i^2 (1-kappa)/kappa) with
+    shrinkage factor kappa ~ TPB(a, b, phi) (a = b = 1/2). The result is (1 - E[kappa | l]) * l. 
+    phi is picked by empirical Bayes over a built-in grid (1e-3 to 1e3) if not given.
+    """
+    loadings = np.asarray(loadings, float)
+    sigma = np.maximum(np.asarray(sigma, float), 1e-12)
+    zabs = np.abs(loadings) / sigma[:, None]
+    logit = np.linspace(-40.0, 60.0, 1001)  # logit(kappa) grid
+    dv = logit[1] - logit[0]
+    kappa = expit(logit)
+    log_k = -np.logaddexp(0, -logit)
+    log_1mk = -np.logaddexp(0, logit)
+    zgrid = np.unique(np.concatenate([np.linspace(0, 20, 1001), np.geomspace(20, max(zabs.max(), 21) * 1.01, 300)]))
+
+    def tables(phi_value: float):
+        log_prior = (b * np.log(phi_value) - betaln(a, b) + (b - 1) * log_k + (a - 1) * log_1mk
+                     - (a + b) * np.log1p((phi_value - 1) * kappa))
+        base = log_prior + log_k + log_1mk + 0.5 * log_k - 0.5 * np.log(2 * np.pi)
+        expo = base[None, :] - 0.5 * kappa[None, :] * zgrid[:, None] ** 2
+        peak = expo.max(axis=1, keepdims=True)
+        weight = np.exp(expo - peak)
+        s0 = weight.sum(axis=1) * dv
+        s1 = (weight * kappa[None, :]).sum(axis=1) * dv
+        return peak[:, 0] + np.log(s0), s1 / s0  # log density of z, E[kappa | z]
+
+    if phi is None:
+        grid = np.geomspace(1e-3, 1e3, 25)
+        flat = zabs.ravel()
+        loglik = [np.interp(flat, zgrid, tables(p)[0]).sum() for p in grid]
+        phi = float(grid[int(np.argmax(loglik))])
+    _, e_kappa = tables(phi)
+    keep = 1.0 - np.interp(zabs, zgrid, e_kappa)
+    return keep * loadings, dict(phi=phi, a=a, b=b)
+
+
+def beta_shrink_loadings(
+    loadings: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    a: float = 0.5,
+    b: float = 0.5,
+    quantile: float = 99.9,
+    n_tau: int = 40,
+) -> tuple[np.ndarray, dict]:
+    """Direct Beta shrinkage of loadings.
+
+    Each column is scaled by a robust level q_c (``quantile`` of |loading|), s = |l| / q_c, and the true
+    scaled weight is given a Beta(a, b) prior on [0, 1] (U-shaped for a, b < 1) with the measured noise
+    sigma_i / q_c as the likelihood.
+    """
+    loadings = np.asarray(loadings, float)
+    sigma = np.maximum(np.asarray(sigma, float), 1e-12)
+    q = np.maximum(np.percentile(np.abs(loadings), quantile, axis=0), 1e-12)
+    s_obs = np.abs(loadings) / q[None, :]
+    tau = sigma[:, None] / q[None, :]  # noise sd in scaled units
+    logit = np.linspace(-30.0, 30.0, 1201)
+    s_grid = expit(logit)
+    log_w = a * np.log(s_grid) + b * np.log1p(-s_grid) - betaln(a, b)  # Beta pdf x Jacobian s(1-s)
+    tau_grid = np.geomspace(max(tau.min(), 1e-6), tau.max() * 1.001, n_tau)
+    x_grid = np.unique(np.concatenate([np.linspace(0, 1.5, 1501), np.geomspace(1.5, max(s_obs.max(), 2.0) * 1.01, 200)]))
+    posterior_mean = np.empty((n_tau, x_grid.size))
+    for i, t in enumerate(tau_grid):
+        expo = log_w[None, :] - 0.5 * ((x_grid[:, None] - s_grid[None, :]) / t) ** 2
+        weight = np.exp(expo - expo.max(axis=1, keepdims=True))
+        posterior_mean[i] = (weight * s_grid[None, :]).sum(axis=1) / weight.sum(axis=1)
+    log_tau_grid = np.log(tau_grid)
+    upper = np.clip(np.searchsorted(log_tau_grid, np.log(tau)), 1, n_tau - 1)
+    lower = upper - 1
+    frac = np.clip((np.log(tau) - log_tau_grid[lower]) / (log_tau_grid[upper] - log_tau_grid[lower]), 0, 1)
+    estimate = np.zeros_like(s_obs)
+    for i in range(n_tau):
+        for index, weight_of in ((lower, 1 - frac), (upper, frac)):
+            mask = index == i
+            if mask.any():
+                estimate[mask] += weight_of[mask] * np.interp(s_obs[mask], x_grid, posterior_mean[i])
+    return np.sign(loadings) * estimate * q[None, :], dict(a=a, b=b, quantile=quantile)
 
 
 def _iter_selected_rows(df, *, start_index: int | None = None, max_index: int | None = None):
@@ -194,7 +299,17 @@ def process_cluster_r1(save_root: str | Path, *, force: bool = False) -> bool:
     return True
 
 
-def process_cluster_r2(save_root: str | Path, *, force: bool = False) -> bool:
+def process_cluster_r2(
+    save_root: str | Path,
+    *,
+    force: bool = False,
+    loading_shrinkage: str | None = "tpb",
+) -> bool:
+    """Second-round clustering. By default (``loading_shrinkage="tpb"``) the retained loadings are shrunk with
+    :func:`tpb_shrink_loadings` before labelling. ``"beta"`` uses :func:`beta_shrink_loadings` instead; pass
+    ``loading_shrinkage=None`` if not using shrinkage."""
+    if loading_shrinkage not in (None, "tpb", "beta"):
+        raise ValueError(f"loading_shrinkage must be None, 'tpb' or 'beta', got {loading_shrinkage!r}")
     save_root = Path(save_root)
     output_path = save_root / "FA_R2_ind.npz"
     fa_path = save_root / "FA_R1.pkl"
@@ -212,7 +327,16 @@ def process_cluster_r2(save_root: str | Path, *, force: bool = False) -> bool:
     with np.load(r1_path, allow_pickle=True) as r1_data:
         noise_ratio = r1_data["noise_ratio_"]
 
-    loadings = fa.components_.T[:, noise_ratio < 0.3]
+    retained_columns = noise_ratio < 0.3
+    loadings = fa.components_.T[:, retained_columns]
+    if loading_shrinkage == "tpb":
+        sigma = loading_noise_sd(zdff, fa.components_.T, columns=retained_columns)
+        loadings, shrink_info = tpb_shrink_loadings(loadings, sigma)
+        print(f"  tpb shrinkage: phi={shrink_info['phi']:.3g}")
+    elif loading_shrinkage == "beta":
+        sigma = loading_noise_sd(zdff, fa.components_.T, columns=retained_columns)
+        loadings, _ = beta_shrink_loadings(loadings, sigma)
+        print("  direct beta shrinkage applied")
     cluster_id = loadings_to_labels(loadings, min_cluster=100, min_weight=0.07, thres_large_cluster=0.9)
 
     max_cluster_size = 0.05
@@ -465,12 +589,13 @@ def process_cluster_pipeline(
     *,
     stages: tuple[str, ...] = DEFAULT_CLUSTER_STAGES,
     force: bool = False,
+    loading_shrinkage: str | None = "tpb",
 ) -> dict[str, bool]:
     results = {}
     if "r1" in stages:
         results["r1"] = process_cluster_r1(save_root, force=force)
     if "r2" in stages:
-        results["r2"] = process_cluster_r2(save_root, force=force)
+        results["r2"] = process_cluster_r2(save_root, force=force, loading_shrinkage=loading_shrinkage)
     if "r3" in stages:
         results["r3"] = process_cluster_r3(save_root, force=force)
     if "r3_dynamics" in stages:
@@ -487,22 +612,25 @@ def export_dff_cluster_pipeline(
     max_index: int | None = None,
     stages: tuple[str, ...] = DEFAULT_CLUSTER_STAGES,
     force: bool = False,
+    loading_shrinkage: str | None = "tpb",
 ) -> None:
     df = load_datalist(datalist_name)
     for ind, row in _iter_selected_rows(df, start_index=start_index, max_index=max_index):
         save_root = Path(row["save_root"])
         print(f"Processing {ind} at {save_root}")
-        process_cluster_pipeline(save_root, stages=stages, force=force)
+        process_cluster_pipeline(save_root, stages=stages, force=force, loading_shrinkage=loading_shrinkage)
 
 
 __all__ = [
     "DEFAULT_CLUSTER_DATALIST",
     "DEFAULT_CLUSTER_STAGES",
+    "beta_shrink_loadings",
     "butter_lowpass_filter",
     "export_dff_cluster_pipeline",
     "factor_loadings",
     "factor_scores",
     "gauss_kernel",
+    "loading_noise_sd",
     "loadings_to_labels",
     "process_cluster_activity",
     "process_cluster_pipeline",
@@ -511,4 +639,5 @@ __all__ = [
     "process_cluster_r3",
     "process_cluster_r3_dynamics",
     "smooth",
+    "tpb_shrink_loadings",
 ]

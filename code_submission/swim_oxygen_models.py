@@ -1,8 +1,8 @@
 """Swim probability of paralysed larval zebrafish as a function of the oxygen level and the swim history.
 
-Everything the two demonstration notebooks need is in this file (nothing is imported from the rest of the repository):
+Everything the demonstration notebooks need is in this file (nothing is imported from the rest of the repository):
 
-    1. data           O2 and swim bins (1 s) of a recording, normoxia / hypoxia windows, the inputs of the models
+    1. data           O2 and swim bins (1 s) of a recording, the period used of every condition (normoxia / hypoxia), the inputs of the models
     2. models         five logistic models with swim and O2 kernels, penalised maximum likelihood, 10-fold cross-validation
     3. scores         R^2 against a pooled intercept-only null, AIC with the effective number of parameters
     4. simulation     free-running simulation of a held-out block and transition matrices P(state(t+k) | state(t))
@@ -10,12 +10,13 @@ Everything the two demonstration notebooks need is in this file (nothing is impo
 Conventions
     * time is binned in 1 s bins; bin t covers [t, t + 1) s of the recording
     * label y[t] = 1 if at least one swim STARTS in bin t
-    * swim input of a bin = sqrt(summed normalised power of the swims that start in it) (rescaled per fish, see prepare_fish)
-    * O2 input = the O2 of the fish z-scored over its normoxia and hypoxia bins (O2 is normalised to the mean of minutes 5-10 = 1)
+    * swim input of a bin = sqrt(summed normalised power of the swims that start in it) (divided by its mean over the swim bins of the fish, see prepare_fish)
+    * O2 input = the relative O2 itself (normalised to the mean of minutes 5-10 = 1; not centred, not scaled)
     * kernels: swim lags 1 ... n_lags, O2 lags 0 ... n_lags - 1 (in bins)
 """
 from __future__ import annotations
 
+import json
 import pickle
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -25,53 +26,49 @@ import pandas as pd
 from h5py import File
 from joblib import Parallel, delayed
 from scipy.optimize import minimize
-from scipy.signal import medfilt
 from scipy.stats import wilcoxon
 
-SAMPLE_RATE_HZ = 6000
-CONDITIONS = ('normoxia', 'hypoxia')
+# All the fixed parameters (settings, the five models, the period used of every recording) are in figshare/parameters.json (next to the recordings).
+def _without_notes(x):      # the keys that start with '_' are notes for the reader of the file
+    return {k: _without_notes(v) for k, v in x.items() if not k.startswith('_')} if isinstance(x, dict) else x
 
-# the five models of the report: swim = kernel of the past swims (None | 'shared' one kernel for both conditions | 'own' one per condition |
-# 'prev' only the previous bin), o2 = kernel of the oxygen (None | 'cur_own' current bin, own weight per condition | 'own' history, own kernel per
-# condition), icpt = 'shared' (one intercept) | 'own' (one per condition). 'fuse' ties the O2 lag-0 weights of the two conditions.
-MODEL_NAMES = ['own Current O2', 'own O2 history', 'own O2 history + shared previous swim', 'shared Swim history', 'own Full model, own intercept, fused']
-LABELS = {'own Current O2': 'Current O2', 'own O2 history': 'O2 history', 'own O2 history + shared previous swim': 'O2 history + previous swim',
-          'shared Swim history': 'Swim history', 'own Full model, own intercept, fused': 'Full model'}
-FULL_MODEL = 'own Full model, own intercept, fused'
+
+with open(Path(__file__).parent / 'figshare' / 'parameters.json') as _fh:
+    PARAMS = _without_notes(json.load(_fh))
+
+SAMPLE_RATE_HZ = PARAMS['sample_rate_hz']
+CONDITIONS = tuple(PARAMS['conditions'])
+MODEL_NAMES = PARAMS['models']['order']
+LABELS = PARAMS['models']['labels']
+FULL_MODEL = PARAMS['full_model']
+SHARED_FULL = PARAMS['shared_full_model']      # reference of the O2 sign rule (fitted only when the rule is needed, never reported)
+SWIM_OFFSET_S = PARAMS['swim_offset_s']      # recordings whose swim record starts this many seconds AFTER the O2 record; their O2 is cropped in oxygen_bins
+PERIOD_USED = PARAMS['period_used']      # the bins [start, stop) of 1 s of every recording and condition on which the models are fitted and scored
 
 
 @dataclass(frozen=True)
 class Settings:
-    """All the settings of the analysis (the defaults are the ones of the reported fits)."""
-    n_lags: int = 25                       # kernel length: swim lags 1..n_lags, O2 lags 0..n_lags-1
-    lambda_swim_grid: tuple = (50.0,)      # strength of the swim-kernel smoothness penalty (a grid is searched by inner cross-validation; one value = fixed)
-    lambda_o2_grid: tuple = (1e5,)         # strength of the L2 penalty of the O2 history (lags 1 ...; lag 0 is not penalised)
-    lambda_fuse: float = 40.0              # tying of the O2 lag-0 weights of the two conditions in the Full model
-    strength_model: str = FULL_MODEL       # the model in which the strengths are chosen (then used for all the models)
-    n_folds: int = 10                      # contiguous blocks per condition
-    purge_s: int = 5                       # bins on each side of a held-out block that are removed from the training bins
-    edge_s: float = 0.02                   # a swim that starts in the last edge_s seconds of a bin is counted in the next bin
-    mask_occupancy: float = 0.5            # a bin is no target if swims of earlier bins cover more than this fraction of it and no swim starts in it
-    min_swim_s: float = 0.04               # shorter swims are removed
-    extend_min: float = 2.0                # length (min) of the extra block of data next to each window
-    match_min: float = 0.5                 # the extra block is used if this fraction of its bins has O2 in the range of the window
-    hypoxia_until_min: float = 40.0        # no hypoxia data after this time (min): the O2 can already be re-oxygenated
-    fix_o2_from_shared: bool = True        # O2 sign rule (see fit_model)
+    """All the settings of the analysis; the values of the reported fits are in figshare/parameters.json ('settings')."""
+    n_lags: int      # kernel length: swim lags 1..n_lags, O2 lags 0..n_lags-1
+    lambda_swim_grid: tuple      # strength of the swim-kernel smoothness penalty (the swim input is standardised per fish: typical swim = 1, so one value applies to all the fish) (a grid is searched by inner cross-validation; one value = fixed)
+    lambda_o2_grid: tuple      # strength of the L2 penalty of the O2 history (lags 1 ...; lag 0 is not penalised)
+    lambda_o2_k2: float      # strength of a second penalty of the O2 history, lambda_k2 * k^2 * w_k^2 on lag k = 1 ... (late lags are penalised more); added to the L2 penalty above (lambda_o2_grid); 0 = off
+    lambda_icpt_diff: float      # strength of the penalty 0.5 * lambda * (b_hypoxia - b_normoxia)^2 on the difference of the two intercepts of the Full model (the level of the intercepts is not penalised)
+    strength_model: str      # the model in which the strengths are chosen (then used for all the models)
+    n_folds: int      # contiguous blocks per condition
+    purge_s: int      # bins on each side of a held-out block removed from the training bins (>= n_lags: no training input contains a held-out bin)
+    edge_s: float      # a swim that starts in the last edge_s seconds of a bin is counted in the next bin
+    mask_occupancy: float      # a bin is no target if swims of earlier bins cover more than this fraction of it and no swim starts in it
+    min_swim_s: float      # shorter swims are removed
+    fix_o2_from_shared: bool      # O2 sign rule (see fit_model); off: all the weights are free
 
 
-CFG = Settings()
+CFG = Settings(**{k: tuple(v) if isinstance(v, list) else v for k, v in PARAMS['settings'].items()})
 
 
 def make_models(cfg: Settings = CFG) -> dict:
-    return {'own Current O2': dict(swim=None, o2='cur_own', icpt='shared'),
-            'own O2 history': dict(swim=None, o2='own', icpt='shared'),
-            'own O2 history + shared previous swim': dict(swim='prev', o2='own', icpt='shared'),
-            'shared Swim history': dict(swim='shared', o2=None, icpt='shared'),
-            FULL_MODEL: dict(swim='own', o2='own', icpt='own', fuse=cfg.lambda_fuse)}
-
-
-# the reference of the O2 sign rule (fitted only when the rule is needed, never reported)
-SHARED_FULL = dict(swim='shared', o2='shared', icpt='shared')
+    """The model specifications of figshare/parameters.json; 'icpt_diff' there is the name of the setting that holds the strength of the penalty on the intercept difference."""
+    return {nm: {k: (getattr(cfg, v) if k == 'icpt_diff' else v) for k, v in spec.items()} for nm, spec in PARAMS['models']['spec'].items()}
 
 
 # ==================================================================================================================================
@@ -87,12 +84,6 @@ def read_swims(root):
     power[power < 0] = 0
     power = power / np.percentile(power[power > 0], 99.99)
     return power, g('swimStartIndT').astype(int), g('swimEndIndT').astype(int)
-
-
-# recordings whose swim record starts this many seconds AFTER the O2 record (key = folder name of the recording); their O2 is cropped in oxygen_bins
-SWIM_OFFSET_S = {'fish03-7dpf': 1000}
-# recordings without the extra block of matched O2 next to the windows (the window of the offset recording is the whole usable period)
-NO_EXTENSION = ('fish03-7dpf',)
 
 
 def oxygen_bins(root, t_end_min=60.0, bin_s=1):
@@ -131,99 +122,6 @@ def swim_bins(root, cfg: Settings = CFG, t_end_min=60.0):
     return count, np.sqrt(psum), cover
 
 
-def detect_periods(o2, win_min=10, smooth_s=61, t_analysis_min=60, normox_start_min=5, hypox_drop=0.5, floor_frac=0.15, min_len_min=5):
-    """Normoxia and hypoxia period of a recording from its O2 trace (1 s bins, relative units), times in minutes.
-
-    hypoxia: O2 falls below hypox_drop x the level of minutes 5-10; the period = the first stretch (>= min_len_min) in which O2 stays in the lowest
-    floor_frac of the drop, at most win_min long. normoxia: from normox_start_min while O2 stays within floor_frac of the drop below the level of
-    minutes 5-10, at most win_min long. Returns dict(normoxia=(lo, hi) | None, hypoxia=(lo, hi) | None, info=...)."""
-    o = np.asarray(o2, float)[:int(t_analysis_min * 60)]
-    s = medfilt(o, smooth_s)
-    tm = np.arange(len(s)) / 60
-    info = {}
-    if tm[-1] < 10: return dict(normoxia=None, hypoxia=None, info=dict(reason='recording shorter than 10 min'))
-    ref = np.median(s[(tm >= 5) & (tm < 10)])
-    floor = s[tm >= 10].min()
-    info.update(ref=ref, floor=floor, ratio=floor / ref if ref > 0 else np.nan)
-    out = dict(normoxia=None, hypoxia=None, info=info)
-    if ref > 0 and floor <= hypox_drop * ref:
-        thr = floor + floor_frac * (ref - floor)
-        low = (s <= thr) & (tm >= 10)
-        segs, i = [], 0
-        while i < len(low):
-            if low[i]:
-                j = i
-                while j < len(low) and low[j]: j += 1
-                segs.append((tm[i], tm[j - 1] + 1 / 60))
-                i = j
-            else: i += 1
-        segs = [g for g in segs if g[1] - g[0] >= min_len_min]
-        if segs:
-            a, b = segs[0]
-            out['hypoxia'] = (round(a, 2), round(min(b, a + win_min), 2))
-            info['hypoxia_segment'] = (round(a, 2), round(b, 2))
-    band = floor_frac * (ref - floor) if out['hypoxia'] is not None else 0.25 * ref
-    ok = s >= ref - band
-    i0 = int(normox_start_min * 60)
-    j = i0
-    while j < len(ok) and ok[j]: j += 1
-    seg = (tm[i0], tm[j - 1] + 1 / 60) if j > i0 else None
-    if seg is not None and seg[1] - seg[0] >= min_len_min:
-        a = seg[0]
-        b = min(seg[1], a + win_min)
-        out['normoxia'] = (round(a, 2), round(b, 2))
-        info['normoxia_segment'] = (round(seg[0], 2), round(seg[1], 2))
-    return out
-
-
-# periods (min) set by hand: they replace the detected ones (the other period is still detected)
-HAND_SET_PERIODS = {'20220730-fish03-TS3': {'normoxia': (3.0, 20.0), 'hypoxia': (30.0, 40.0)},
-                    'fish01-6dpf': {'normoxia': (5.0, 20.0)},
-                    # fish03-7dpf: minutes of the SWIM record (the O2 record starts 1000 s earlier, SWIM_OFFSET_S); normoxia = the re-normoxia after the hypoxia
-                    'fish03-7dpf': {'hypoxia': (13.33, 23.33), 'normoxia': (33.33, 43.33)},
-                    # 20220912-fish02 (gtACR2; 0-20 min normal water, 20-40 min low-O2 perfusion): the swim rate is high in 0-8 min; the onset burst of swimming at 26-28 min is left out
-                    '20220912-fish02': {'normoxia': (8.0, 20.0), 'hypoxia': (30.0, 40.0)}}
-
-
-def analysis_windows(root, name='', cfg: Settings = CFG, hand_set=HAND_SET_PERIODS):
-    """(lo, hi) in minutes of the normoxia and the hypoxia window of a recording: detected from its O2 trace (detect_periods); the hypoxia window is
-    extended up to cfg.hypoxia_until_min while O2 stays low; hand-set periods replace the detected ones; a window must lie inside the swim record."""
-    o2 = oxygen_bins(root, 240)
-    count, _, _ = swim_bins(root, cfg, t_end_min=240)
-    n = min(len(o2), len(count))
-    p = detect_periods(o2[:n])
-    record_min = len(count) / 60
-    if p['hypoxia'] is not None and 'hypoxia_segment' in p['info']:
-        seg_end = p['info']['hypoxia_segment'][1]
-        p['hypoxia'] = (p['hypoxia'][0], round(min(cfg.hypoxia_until_min, max(p['hypoxia'][1], min(seg_end, cfg.hypoxia_until_min))), 2))
-    for c, w in hand_set.get(name, {}).items(): p[c] = tuple(w)
-    out = {}
-    for c in CONDITIONS:
-        w = p[c]
-        if w is not None and w[1] > record_min: w = (w[0], round(record_min, 2)) if record_min - w[0] >= 5 else None
-        out[c] = w
-    return out
-
-
-def extension_block(o2, lo, hi, condition, cfg: Settings = CFG):
-    """An extra block of cfg.extend_min minutes next to the window (lo, hi) whose O2 matches the O2 of the window: the block (outside the window) with
-    the largest fraction of bins in the range of the window (5-95 percentile -/+ 1 s.d.), ties to the block closest to the window. Returns
-    (start, end) in minutes or None if no block has at least cfg.match_min of its bins in the range."""
-    tm = np.arange(len(o2)) / 60
-    ow = o2[(tm >= lo) & (tm < hi)]
-    sd = ow.std()
-    q = (np.percentile(ow, 5) - sd, np.percentile(ow, 95) + sd)
-    amin, amax = (5, 25) if condition == 'normoxia' else (20, min(len(o2) / 60, cfg.hypoxia_until_min))
-    best = None
-    for a in np.arange(amin, amax - cfg.extend_min + 1e-9, 1 / 6):
-        b = a + cfg.extend_min
-        if b > lo and a < hi: continue
-        oe = o2[(tm >= a) & (tm < b)]
-        key = (np.mean((oe >= q[0]) & (oe <= q[1])), -min(abs(a - hi), abs(b - lo)))
-        if best is None or key > best[0]: best = (key, a, b)
-    return (best[1], best[2]) if best is not None and best[0][0] >= cfg.match_min else None
-
-
 def test_chunks(idx, n_folds, purge_s):
     """Contiguous blocks of the bins idx of one condition: (positions of the held-out block, positions of the training bins) per fold; the training
     bins within purge_s bins of the held-out block are removed."""
@@ -242,43 +140,39 @@ def lag_matrix(x, lags):
     return M
 
 
-def prepare_fish(name, root, cfg: Settings = CFG, windows=None):
+def prepare_fish(name, root, cfg: Settings = CFG):
     """Everything the models need for one recording, as a dict of arrays.
 
-    windows: {'normoxia': (lo, hi), 'hypoxia': (lo, hi)} in minutes, detected from the O2 trace if None.
-    The bins of a condition = its window plus an extra block of matched O2 (extension_block), from bin n_lags on, without the bins that only hold the
-    continuation of a swim that started earlier.
+    The bins of a condition = its period used (PERIOD_USED), from bin n_lags on, without the bins that only hold the continuation of a swim that started
+    earlier.
 
-    Keys: o2 (1 s bins), count (swim starts per bin), sw (swim input), z (z-scored O2), D[condition] = (y, bin indices), iall / yall / call (both
-    conditions stacked: bin index, label, condition 0 / 1), folds[condition] (see test_chunks), Ls / Lo (swim / O2 lag matrices), windows, extra."""
+    Keys: o2 (1 s bins), count (swim starts per bin), sw (swim input), D[condition] = (y, bin indices), iall / yall / call (both
+    conditions stacked: bin index, label, condition 0 / 1), folds[condition] (see test_chunks), Ls / Lo (swim / O2 lag matrices), windows (the period used
+    of every condition, in minutes)."""
     o2 = oxygen_bins(root, 60)
     count, vigor, cover = swim_bins(root, cfg, t_end_min=60)
     n = min(len(o2), len(count))
     o2, count, vigor, cover = o2[:n], count[:n], vigor[:n], cover[:n]
-    if windows is None: windows = analysis_windows(root, name, cfg)
     first_bin = cfg.n_lags
-    t_min = np.arange(n) / 60
-    in_period = lambda lo, hi: (t_min >= lo) & (t_min < hi) & (np.arange(n) >= first_bin)
     drop = (cover > cfg.mask_occupancy) & (count == 0)      # left out as targets (they stay in the swim history)
-    D, extra = {}, {}
+    D = {}
     for c in CONDITIONS:
-        lo, hi = windows[c]
-        mask = in_period(lo, hi)
-        e = extension_block(o2, lo, hi, c, cfg) if name not in NO_EXTENSION else None
-        if e is not None:
-            extra[c] = (min(lo, e[0]), max(hi, e[1]))      # window, the gap and the block as one continuous period
-            mask = mask | in_period(*extra[c])
+        start, stop = PERIOD_USED[name][c]
+        mask = np.zeros(n, bool)
+        mask[max(start, first_bin):min(stop, n)] = True
         idx = np.flatnonzero(mask & ~drop)
         D[c] = (count[idx] > 0.02, idx)
     iall = np.concatenate([D[c][1] for c in CONDITIONS])
     yall = np.concatenate([D[c][0] for c in CONDITIONS])
     call = np.concatenate([np.full(len(D[c][1]), ci) for ci, c in enumerate(CONDITIONS)])
-    z = (o2 - o2[iall].mean()) / o2[iall].std()      # O2 over both windows: centred and scaled, so that one intercept and the O2 input can describe both conditions
     m = count > 0.02
-    sw = vigor * (count[m].mean() / vigor[m].mean())      # swim input: the vigor, rescaled per fish to the mean occupancy of its swim bins
-    return dict(name=name, n=n, o2=o2, count=count, sw=sw, z=z, D=D, iall=iall, yall=yall, call=call,
+    # swim input: the vigor divided by its mean over the swim bins of the fish, so that a typical swim is 1 in every fish. Purpose: the strength of the smoothness penalty
+    # of the swim kernel (lambda_swim_grid) acts on the weights, i.e. its effect depends on the unit of the input; with the same unit in every fish (typical swim = 1) one
+    # lambda means the same smoothing in all the fish (the mean vigor of a swim bin differs between the fish by a factor of ~3, the penalty effect by ~10).
+    sw = vigor / vigor[m].mean()
+    return dict(name=name, n=n, o2=o2, count=count, sw=sw, D=D, iall=iall, yall=yall, call=call,
                 folds={c: test_chunks(D[c][1], cfg.n_folds, cfg.purge_s) for c in CONDITIONS},
-                Ls=lag_matrix(sw, range(1, cfg.n_lags + 1)), Lo=lag_matrix(z, range(cfg.n_lags)), windows=windows, extra=extra)
+                Ls=lag_matrix(sw, range(1, cfg.n_lags + 1)), Lo=lag_matrix(o2, range(cfg.n_lags)), windows={c: (PERIOD_USED[name][c][0] / 60, PERIOD_USED[name][c][1] / 60) for c in CONDITIONS})
 
 
 def fold_split(fish, k):
@@ -324,33 +218,36 @@ def design(spec, fish, idx, cid):
 
 
 def penalty_block(n, kind):
-    """Penalty matrix of one kernel of n weights: swim kernels 'smooth' (squared second differences + a tiny ridge), O2 kernels plain L2."""
+    """Penalty matrix of one kernel of n weights: swim kernels 'smooth' (squared second differences), 
+    O2 kernels plain L2 ('o2') or k^2 ('o2_k2': the weight at lag k is penalised by k^2; the n weights are lags 1 ... n)."""
     if kind == 'o2': return np.eye(n)
+    if kind == 'o2_k2': return np.diag(np.arange(1, n + 1, dtype=float) ** 2)
     D2 = np.diff(np.eye(n), 2, axis=0)
     return D2.T @ D2 + 1e-3 * np.eye(n)
 
 
 def penalty_matrix(blocks, kind):
-    """Penalty of all the kernels of one kind ('swim' or 'o2'); a single-weight kernel gets a tiny ridge; the O2 lag-0 weight is not penalised."""
+    """Penalty of all the kernels of one kind ('swim', 'o2' = L2 or 'o2_k2' = k^2 on the O2 kernels)."""
     P = np.zeros((sum(b[2] for b in blocks),) * 2)
     for k_, s, L in blocks:
-        if k_ != kind: continue
+        if k_ != kind.split('_')[0]: continue
         if L == 1:
-            P[s, s] = 1e-6
+            if kind != 'o2_k2': P[s, s] = 1e-6
             continue
-        a = 1 if kind == 'o2' else 0
+        a = 1 if kind.startswith('o2') else 0
         P[s + a:s + L, s + a:s + L] = penalty_block(L - a, kind)
-        if a: P[s, s] = 1e-6
+        if a and kind == 'o2': P[s, s] = 1e-6
     return P
 
 
-def fuse_matrix(blocks):
-    """w' F w = (O2 lag-0 weight of normoxia - O2 lag-0 weight of hypoxia)^2"""
-    F = np.zeros((sum(b[2] for b in blocks),) * 2)
-    o2 = [b for b in blocks if b[0] == 'o2']
-    u, v = o2[0][1], o2[1][1]
-    F[u, u] += 1; F[v, v] += 1; F[u, v] -= 1; F[v, u] -= 1
-    return F
+def icpt_diff_matrix(blocks):
+    """w' D w = (intercept of normoxia - intercept of hypoxia)^2 for the models with an own intercept per condition (zero matrix for the others).
+    Within a condition the oxygen varies little, so the O2 weight and the intercept of the condition can trade off against each other; sharing the baseline
+    between the conditions (the penalty) makes the O2 weights carry the difference of the swim rate between the conditions."""
+    D = np.zeros((sum(b[2] for b in blocks),) * 2)
+    kind, s, L = blocks[0]
+    if kind == 'icpt' and L == 2: D[s:s + 2, s:s + 2] = [[1, -1], [-1, 1]]
+    return D
 
 
 # convergence of the optimiser: tight, so that the fit (a convex problem) does not depend on the last digits of the inputs
@@ -389,7 +286,7 @@ def select_strengths(fish, itr, ytr, ctr, cfg: Settings = CFG, models=None):
     spec = models[cfg.strength_model]
     Z, blocks = design(spec, fish, itr, ctr)
     Ps, Po = penalty_matrix(blocks, 'swim'), penalty_matrix(blocks, 'o2')
-    Pf = spec['fuse'] * fuse_matrix(blocks) if spec.get('fuse') else 0
+    Pf = (spec['icpt_diff'] * icpt_diff_matrix(blocks) if spec.get('icpt_diff') else 0) + cfg.lambda_o2_k2 * penalty_matrix(blocks, 'o2_k2')      # penalties that are not searched
     yb = ytr.astype(float)
     w0 = start_weights(Z, yb, blocks[0][2])
     folds = inner_folds(itr, ctr, cfg.n_folds, cfg.purge_s)
@@ -408,12 +305,12 @@ def select_strengths(fish, itr, ytr, ctr, cfg: Settings = CFG, models=None):
 def fit_model(fish, spec, itr, ytr, ctr, lam, cfg: Settings = CFG, apply_rule=True):
     """Fit one model on the bins (itr, ytr, ctr). Returns (weights, design, blocks, penalty matrix, fixed O2 lag-0 weight or None).
 
-    O2 sign rule (cfg.fix_o2_from_shared; models with an own intercept, own swim kernels and own O2 kernels): if the mean O2 lag-0 weight is negative
-    (more O2 would lower the swim probability), the shared Full model is fitted on the same bins; if ITS O2 lag-0 weight is positive, the O2 lag-0
-    weights of the own model are fixed to that value and all the other weights are refitted. The fixed weights do not count as parameters."""
+    O2 sign rule (cfg.fix_o2_from_shared, off by default; models with an own intercept, own swim kernels and own O2 kernels): if the mean O2 lag-0 weight
+    is negative (more O2 would lower the swim probability), the shared Full model is fitted on the same bins; if ITS O2 lag-0 weight is positive, the
+    O2 lag-0 weights of the own model are fixed to that value and all the other weights are refitted. The fixed weights do not count as parameters."""
     Z, blocks = design(spec, fish, itr, ctr)
-    P = lam['swim'] * penalty_matrix(blocks, 'swim') + lam['o2'] * penalty_matrix(blocks, 'o2')
-    if spec.get('fuse'): P = P + spec['fuse'] * fuse_matrix(blocks)
+    P = lam['swim'] * penalty_matrix(blocks, 'swim') + lam['o2'] * penalty_matrix(blocks, 'o2') + cfg.lambda_o2_k2 * penalty_matrix(blocks, 'o2_k2')
+    if spec.get('icpt_diff'): P = P + spec['icpt_diff'] * icpt_diff_matrix(blocks)
     yb = ytr.astype(float)
     w0 = start_weights(Z, yb, blocks[0][2])
     w = fit_penalised(Z, yb, P, w0)
@@ -461,8 +358,9 @@ def full_task(fish, cfg: Settings = CFG):
         ll = loglik_bins(fish['yall'], eta)
         pr = 1 / (1 + np.exp(-eta))
         H = (Z * (pr * (1 - pr))[:, None]).T @ Z
+        A = np.linalg.solve(H + P + 1e-9 * np.eye(len(w)), H)
         out[nm] = dict(o2_fixed=fixed, w=w, blocks=blocks, ll_in=ll.sum(), ll_in_n=ll[fish['call'] == 0].sum(), ll_in_h=ll[fish['call'] == 1].sum(),
-                       edf=float(np.trace(np.linalg.solve(H + P + 1e-9 * np.eye(len(w)), H))))
+                       edf=float(np.trace(A)), edf_cols=np.diag(A).copy())      # edf of the model and the share of every parameter (column of the design) in it
     return out
 
 
@@ -492,6 +390,24 @@ def null_loglik(fish, cfg: Settings = CFG):
     return held, insample
 
 
+def edf_by_condition(blocks, edf_cols):
+    """Effective number of parameters of each condition (normoxia, hypoxia): the parameters of that condition (the intercept / kernels with an own weight
+    set per condition: an intercept block of 2 columns, or two blocks of a kind, first = normoxia, second = hypoxia) plus half of every shared parameter.
+    edf_normoxia + edf_hypoxia = the edf of the model."""
+    e = np.zeros(2)
+    own = {k: [b for b in blocks if b[0] == k] for k in ('swim', 'o2')}
+    for kind, s, L in blocks:
+        if kind == 'icpt':
+            if L == 2: e += edf_cols[s:s + L]
+            else: e += edf_cols[s:s + L].sum() / 2
+    for k, bl in own.items():
+        if len(bl) == 2:
+            for ci, (_, s, L) in enumerate(bl): e[ci] += edf_cols[s:s + L].sum()
+        else:
+            for _, s, L in bl: e += edf_cols[s:s + L].sum() / 2
+    return e
+
+
 def score_table(fishes, LF, LFULL, cfg: Settings = CFG):
     """One row per fish and model: R^2 (in-sample and held-out) = 1 - loglik(model) / loglik(pooled null), AIC = 2 edf - 2 loglik, edf, the O2 lag-0 weights
     of the models with an own O2 kernel. Columns for both conditions: pooled over all the bins (r2_in, r2_cv, aic: a condition with more bins counts more),
@@ -507,10 +423,11 @@ def score_table(fishes, LF, LFULL, cfg: Settings = CFG):
             r2_in_n, r2_in_h = 1 - f['ll_in_n'] / nuli[0], 1 - f['ll_in_h'] / nuli[1]
             r2_cv_n, r2_cv_h = 1 - ll[0] / nul[0], 1 - ll[1] / nul[1]
             n_n, n_h = len(fish['D']['normoxia'][0]), len(fish['D']['hypoxia'][0])      # bins of the two conditions
-            aic_n, aic_h = 2 * f['edf'] - 2 * f['ll_in_n'], 2 * f['edf'] - 2 * f['ll_in_h']
+            edf_n, edf_h = edf_by_condition(f['blocks'], f['edf_cols'])      # own parameters of the condition + half of the shared ones
+            aic_n, aic_h = 2 * edf_n - 2 * f['ll_in_n'], 2 * edf_h - 2 * f['ll_in_h']      # the two conditions add up to the AIC of the model
             rows.append(dict(fish=fish['name'], model=nm, edf=f['edf'], aic=2 * f['edf'] - 2 * f['ll_in'], aic_n=aic_n, aic_h=aic_h,
                              # balanced AIC = AIC per bin: mean over the two conditions of (-2 loglik of the condition / its bins) + 2 edf / all bins
-                             aic_bal=((aic_n - 2 * f['edf']) / n_n + (aic_h - 2 * f['edf']) / n_h) / 2 + 2 * f['edf'] / (n_n + n_h),
+                             aic_bal=-f['ll_in_n'] / n_n - f['ll_in_h'] / n_h + 2 * f['edf'] / (n_n + n_h),
                              r2_in=1 - f['ll_in'] / sum(nuli), r2_in_n=r2_in_n, r2_in_h=r2_in_h, r2_in_bal=(r2_in_n + r2_in_h) / 2,
                              r2_cv=1 - ll.sum() / sum(nul), r2_cv_n=r2_cv_n, r2_cv_h=r2_cv_h, r2_cv_bal=(r2_cv_n + r2_cv_h) / 2, w0_n=wn, w0_h=wh))
     return pd.DataFrame(rows)
@@ -532,7 +449,8 @@ def save_results(path, cfg, fishes, LF, LFULL):
 def load_results(path):
     with open(path, 'rb') as fh:
         r = pickle.load(fh)
-    return Settings(**r['settings']), r['fishes'], r['LF'], r['LFULL']
+    known = Settings.__dataclass_fields__      # settings of older fits that no longer exist (the extension of the windows) are ignored
+    return Settings(**{k: v for k, v in r['settings'].items() if k in known}), r['fishes'], r['LF'], r['LFULL']
 
 
 def repeated_measures_anova(X):
@@ -628,12 +546,12 @@ def lagged_sum(x, kernel, start):
     return out
 
 
-def model_parts(w, blocks, z):
+def model_parts(w, blocks, o2_in):
     """What a free run needs: per condition the O2 term of every bin, the swim kernel and the intercept."""
     b0, sw, o2 = [], [], []
     for c in (0, 1):
         i0, s, o = kernels_of(w, blocks, c)
-        b0.append(i0); sw.append(s if s is not None else np.zeros(0)); o2.append(lagged_sum(z, o, 0) if o is not None else np.zeros(len(z)))
+        b0.append(i0); sw.append(s if s is not None else np.zeros(0)); o2.append(lagged_sum(o2_in, o, 0) if o is not None else np.zeros(len(o2_in)))
     return o2, sw, b0
 
 
@@ -657,7 +575,7 @@ def free_run(parts, sw_obs, pool, cond_of_bin, lo, hi, n_sim, rng):
 
 
 def condition_of_bins(fish):
-    """The condition (0 / 1) of every bin of the recording (bins outside the windows get the condition of the nearest bin used)."""
+    """The condition (0 / 1) of every bin of the recording (bins outside the periods used get the condition of the nearest bin used)."""
     ii = np.concatenate([fish['D'][c][1] for c in CONDITIONS])
     cc = np.concatenate([np.full(len(fish['D'][c][1]), ci) for ci, c in enumerate(CONDITIONS)])
     o = np.argsort(ii)
@@ -710,7 +628,7 @@ def simulate_fish(fish, fold_weights, cfg: Settings = CFG, horizon=10, n_sim=100
             real[ci] += pair_stats((fish['count'][lo:hi + 1] > 0).astype(float), horizon)
             for nm in MODEL_NAMES:
                 w, blocks = fold_weights[k][nm]
-                Y, _ = free_run(model_parts(w, blocks, fish['z']), fish['sw'], pool, cond_of_bin, lo, hi, n_sim, rng)
+                Y, _ = free_run(model_parts(w, blocks, fish['o2']), fish['sw'], pool, cond_of_bin, lo, hi, n_sim, rng)
                 sim[nm][ci] += pair_stats(Y, horizon)
     return dict(real=real, model=sim)
 
