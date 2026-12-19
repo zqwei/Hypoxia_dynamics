@@ -1,0 +1,36 @@
+"""Circuit model of swimming: a CPG input drives swim events, swims drive NEMO, NEMO releases NE, NE drives the astroglia, and NE and the astroglia act back on the swim probability."""
+import numpy as np
+import pandas as pd
+
+DT = 0.01      # time step (s)
+T_TOTAL_S = 600      # simulated time (s)
+
+
+def simulate(k_nemo, t_total_s=T_TOTAL_S, dt=DT, tau_swim=0.05, tau_nemo=0.1, tau_glia=3, tau_ne=0.1, seed=None):
+    """One simulation; k_nemo = the NEMO increase per swim. The CPG gives an input every second.
+    Returns [swim bout durations (s), intervals between the bouts (s)]."""
+    prng = np.random.RandomState(seed)
+    t_tot = int(t_total_s / dt)
+    cpg_swim = np.zeros(t_tot)
+    cpg_swim[int(1 / dt)::int(1 / dt)] = 1
+    swim_prob = prng.rand(t_tot)
+    swim_prob_exp = ne = glia = nemo = amplitude_swim = 0
+    swim_ = np.zeros(t_tot)
+    for t in range(t_tot):
+        swim_prob_exp = -swim_prob_exp / tau_swim * dt + swim_prob_exp + cpg_swim[t]
+        swim_prob_exp = max(swim_prob_exp + np.clip(ne - glia, -3, 3) / 3, 0)
+        amplitude_swim = 1 if (swim_prob[t] < swim_prob_exp) & (swim_prob_exp > 0.01) & (amplitude_swim == 0) else 0
+        nemo = (-nemo + amplitude_swim * k_nemo) / tau_nemo * dt + nemo
+        ne = max((-ne + max(nemo - 0.3, 0)) / tau_ne * dt + ne, 0)
+        glia = max((-glia + ne * 3) / tau_glia * dt + glia, 0)
+        swim_[t] = amplitude_swim
+    swim_times = np.where(pd.Series(swim_).rolling(5, min_periods=1).sum() > 0)[0]
+    gap = (swim_times[1:] - swim_times[:-1]) > 1
+    swim_start = swim_times[np.r_[True, gap]]
+    swim_end = swim_times[np.where(gap)[0] - 1]
+    return [(swim_end - swim_start[:-1] - 5) * dt, (swim_start[1:] - swim_end + 5) * dt, swim_times]
+
+
+def swim_rate(bouts, t_total_s=T_TOTAL_S):
+    """Swim bouts per second of the simulated time."""
+    return len(bouts[0]) / t_total_s

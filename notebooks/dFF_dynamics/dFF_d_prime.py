@@ -24,15 +24,15 @@ for ind, row in df.iterrows():
     if ind==8:
         dFF_ = dFF_[:, :-1]
 
+    time1 = 30
+    time2 = 40
     prob_2 = ((time_stamp/60<20) & (time_stamp/60>10))
-    prob_1 = ((time_stamp/60<40) & (time_stamp/60>25))
+    prob_1 = ((time_stamp/60<time2) & (time_stamp/60>time1))
     x = dFF_[:, prob_1].astype('float')
     y = dFF_[:, prob_2].astype('float')
     normalized = np.sqrt((np.nanvar(x, axis=1) + np.nanvar(y, axis=1))/2)
 
     prob_2 = ((time_stamp/60<20) & (time_stamp/60>10))
-    time1 = 25
-    time2 = 35
     prob_1 = ((time_stamp/60<time2) & (time_stamp/60>time1))
     x = dFF_[:, prob_1].astype('float') # hypoxia
     y = dFF_[:, prob_2].astype('float') # normxia
