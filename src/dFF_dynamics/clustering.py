@@ -612,7 +612,7 @@ def export_dff_cluster_pipeline(
     max_index: int | None = None,
     stages: tuple[str, ...] = DEFAULT_CLUSTER_STAGES,
     force: bool = False,
-    loading_shrinkage: str | None = "tpb",
+    loading_shrinkage: str | None = "beta",
 ) -> None:
     df = load_datalist(datalist_name)
     for ind, row in _iter_selected_rows(df, start_index=start_index, max_index=max_index):
