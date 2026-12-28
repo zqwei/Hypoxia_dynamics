@@ -1,4 +1,11 @@
-"""Circuit model of swimming: a CPG input drives swim events, swims drive NEMO, NEMO releases NE, NE drives the astroglia, and NE and the astroglia act back on the swim probability."""
+"""
+Circuit model of swimming: 
+a CPG input drives swim events, 
+swims drive NEMO, 
+NEMO releases NE, 
+NE drives the astroglia, 
+and NE and the astroglia act back on the swim probability.
+"""
 import numpy as np
 
 DT = 0.01      # time step (s)
@@ -14,8 +21,13 @@ def simulate(k_nemo,
              tau_ne=0.1, 
              g_glia = 3,
              seed=None):
-    """One simulation; k_nemo = the NEMO increase per swim. The CPG gives an input every second.
-    Returns [swim bout durations (s), intervals between the bouts (s)]."""
+    """
+    One simulation; 
+    k_nemo = the NEMO increase per swim; 
+    g_glia = the gain of NE signaling to the astroglia.
+    The CPG gives an input every second.
+    Returns bouts(swim trace): (bout start steps, bout end steps, bouts per second, mean bout duration in s).
+    """
     prng = np.random.RandomState(seed)
     t_tot = int(t_total_s / dt)
     cpg_swim = np.zeros(t_tot)
@@ -36,7 +48,10 @@ def simulate(k_nemo,
     return bouts(swim_, dt)
 
 def bouts(swim, dt=DT, max_gap=0.05):
-    """Bouts per second and mean bout duration (s)."""
+    """
+    Bouts from a swim trace (swims no more than max_gap apart belong to one bout):
+    (start steps, end steps, bouts per second, mean bout duration in s).
+    """
     t = np.where(swim)[0]
     new = np.diff(t) > int(round(max_gap / dt))
     start, end = t[np.r_[True, new]], t[np.r_[new, True]]
@@ -45,4 +60,4 @@ def bouts(swim, dt=DT, max_gap=0.05):
 
 def swim_rate(bouts, t_total_s=T_TOTAL_S):
     """Swim bouts per second of the simulated time."""
-    return len(bouts[0]) / t_total_s
+    return bouts[2]
